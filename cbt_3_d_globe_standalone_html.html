@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>3D Globe → Zoom Provinces → Show Villages</title>
+  <style>
+    html, body { height: 100%; margin: 0; }
+    body {
+      background: radial-gradient(1200px 600px at 70% -10%, #1a5563 0%, #0e2f3a 40%, #082129 100%);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji";
+      color: #e8f3f6;
+    }
+    #globe { position: fixed; inset: 0; }
+    .ui { position: fixed; left: 16px; bottom: 16px; display: flex; gap: 8px; flex-wrap: wrap; }
+    .btn { appearance: none; border: 1px solid rgba(255,255,255,.14); color: #e8f3f6; background: rgba(255,255,255,.06); padding: 8px 10px; border-radius: 10px; cursor: pointer; font-size: 12px; backdrop-filter: blur(4px); }
+    .btn:hover { background: rgba(255,255,255,.1); }
+    .tests { position: fixed; right: 16px; bottom: 16px; padding: 8px 10px; border-radius: 10px; font-size: 12px; }
+    .ok { background: #e7f8ee; color: #0b7a3e; border: 1px solid #bde8cd; }
+    .err { background: #fff3f3; color: #b00020; border: 1px solid #ffd4d4; white-space: pre-wrap; max-width: 360px; }
+    .status { position: fixed; left: 16px; top: 16px; padding: 8px 10px; border-radius: 10px; font-size: 12px; background: rgba(0,0,0,.35); border: 1px solid rgba(255,255,255,.18); max-width: 520px; }
+    .status details { margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <div id="globe" aria-label="CBT 3D Globe – Provinces & Villages"></div>
+  <div class="ui">
+    <button id="reset" class="btn">Reset view</button>
+  </div>
+  <div id="status" class="status">Loading…</div>
+  <div id="tests" class="tests" style="display:none"></div>
+
+  <script>
+    // =====================
+    // Robust loader: tries local files first, then multiple CDNs
+    // Put local copies into ./libs if CDNs are blocked
+    // =====================
+    function loadScriptSeq(urls, label) {
+      return new Promise((resolve, reject) => {
+        let i = 0;
+        const tryNext = () => {
+          if (i >= urls.length) return reject(new Error('All sources failed for ' + label + ':\n' + urls.join(', ')));
+          const src = urls[i++];
+          const s = document.createElement('script');
+          s.src = src;
+          s.async = false; // preserve order
+          s.onload = () => resolve(src);
+          s.onerror = () => { s.remove(); tryNext(); };
+          document.head.appendChild(s);
+        };
+        tryNext();
+      });
+    }
+
+    const THREE_SOURCES = [
+      './libs/three.min.js',
+      'https://unpkg.com/three@0.161.0/build/three.min.js',
+      'https://cdn.jsdelivr.net/npm/three@0.161.0/build/three.min.js',
+      'https://cdnjs.cloudflare.com/ajax/libs/three.js/0.161.0/three.min.js'
+    ];
+    const GLOBE_SOURCES = [
+      './libs/globe.gl.min.js',
+      'https://unpkg.com/globe.gl@2.31.1/dist/globe.gl.min.js',
+      'https://cdn.jsdelivr.net/npm/globe.gl@2.31.1/dist/globe.gl.min.js'
+    ];
+
+    const statusEl = document.getElementById('status');
+    function setStatus(msg) { statusEl.textContent = msg; }
+    function showError(msg) {
+      statusEl.innerHTML = '<b>Error</b>: ' + msg +
+        '<details><summary>How to fix quickly</summary>' +
+        '<ol style="margin:6px 0 0 16px">' +
+        '<li>Create a <code>libs</code> folder next to this HTML.</li>' +
+        '<li>Download <code>three.min.js</code> and <code>globe.gl.min.js</code> into <code>./libs</code>.</li>' +
+        '<li>Reload this page (works even offline).</li>' +
+        '</ol>' +
+        '<div style="opacity:.8">Tip: If you host on Netlify/Vercel, CDNs usually load fine.</div>' +
+        '</details>';
+      statusEl.style.background = '#fff3f3';
+      statusEl.style.borderColor = '#ffd4d4';
+      statusEl.style.color = '#b00020';
+    }
+
+    // =====================
+    // Data
+    // =====================
+    const DATA = [
+      { name: 'Điện Biên', lat: 21.386, lng: 103.017, villages: ['Che Can Village', 'Kha Village', 'Ta Phin Village'] },
+      { name: 'Lai Châu',  lat: 22.394, lng: 103.458, villages: ['Lao Chai Village', 'Si Thau Chai Village'] },
+      { name: 'Sơn La',    lat: 21.329, lng: 103.918, villages: ['Đông Xương Village', 'Phay Village', 'Luot Village', 'Mường Chiên Village', 'Nà Tấu Village', 'Đồi Village', 'Nà Sàng Village', 'Vạt Village', 'Mường Ản Village', 'Nà Bài Village'] },
+      { name: 'Phú Thọ',   lat: 21.322, lng: 105.402, villages: ['Cội Village', 'Lập Village', 'Dù Village', 'Kẻ Village', 'Sung Village', 'Đá Bia Village', 'Mỏ Hem Village', 'Bưởi Cái Village'] }
+    ];
+
+    const provinces = DATA.map(p => ({ type: 'province', name: p.name, lat: p.lat, lng: p.lng }));
+
+    function villagesFor(prov) {
+      const src = DATA.find(d => d.name === prov.name);
+      if (!src) return [];
+      const n = src.villages.length; const res = [];
+      for (let i = 0; i < n; i++) {
+        const label = `${src.villages[i]} — ${src.name}`;
+        const a = (Math.PI * 2 * i) / n; // angle
+        const rLat = 0.3 + (i % 2) * 0.12;
+        const rLng = 0.35 + ((i + 1) % 2) * 0.12;
+        res.push({ type: 'village', name: label, lat: src.lat + Math.cos(a) * rLat, lng: src.lng + Math.sin(a) * rLng });
+      }
+      return res;
+    }
+
+    let globe, currentLabels = provinces.slice();
+
+    async function boot() {
+      try {
+        setStatus('Loading three.js…');
+        await loadScriptSeq(THREE_SOURCES, 'three.js');
+        setStatus('Loading globe.gl…');
+        await loadScriptSeq(GLOBE_SOURCES, 'globe.gl');
+        setStatus('Initializing…');
+        init();
+      } catch (e) { showError(e.message || e); }
+    }
+
+    function init() {
+      if (typeof THREE === 'undefined') { showError('THREE not available'); return; }
+      if (typeof Globe !== 'function') { showError('globe.gl not available'); return; }
+
+      const el = document.getElementById('globe');
+      globe = Globe()(el)
+        .backgroundColor('#0e2f3a')
+        .showAtmosphere(true)
+        .globeImageUrl('./libs/earth-blue-marble.jpg') // try local textures first
+        .bumpImageUrl('./libs/earth-topology.png')
+        .labelsData(currentLabels)
+        .labelLat('lat')
+        .labelLng('lng')
+        .labelText(d => d.name)
+        .labelSize(d => d.type === 'province' ? 1.2 : 1.0)
+        .labelAltitude(d => d.type === 'province' ? 0.012 : 0.016)
+        .labelDotRadius(d => d.type === 'province' ? 0.5 : 0.38)
+        .labelColor(d => d.type === 'province' ? 'rgba(240,138,36,0.98)' : 'rgba(255,255,255,0.95)')
+        .ringsData([])
+        .ringColor(() => (t) => `rgba(240,138,36,${1 - t})`)
+        .ringMaxRadius(5)
+        .ringPropagationSpeed(2)
+        .ringRepeatPeriod(1200);
+
+      // If local textures missing, switch to CDN; if still fail, use flat color globe
+      const img = new Image();
+      img.onload = () => { /* local textures ok */ };
+      img.onerror = () => {
+        // Try CDN textures
+        globe.globeImageUrl('https://unpkg.com/three-globe/example/img/earth-blue-marble.jpg');
+        globe.bumpImageUrl('https://unpkg.com/three-globe/example/img/earth-topology.png');
+        // After a grace period, if still blank, set flat material color
+        setTimeout(() => {
+          try { globe.globeMaterial().color = new THREE.Color('#294b57'); } catch {}
+        }, 1200);
+      };
+      img.src = './libs/earth-blue-marble.jpg';
+
+      globe.pointOfView({ lat: 16.2, lng: 106.3, altitude: 1.9 }, 1200);
+      globe.onLabelClick((d) => { if (d.type === 'province') focusProvince(d); });
+      globe.onLabelHover((obj) => { el.style.cursor = obj ? 'pointer' : 'grab'; });
+
+      const controls = globe.controls();
+      controls.enableDamping = true; controls.dampingFactor = 0.06; controls.rotateSpeed = 0.5;
+      controls.autoRotate = true; controls.autoRotateSpeed = 0.5;
+
+      document.getElementById('reset').addEventListener('click', resetView);
+
+      setStatus('Ready');
+      setTimeout(runTests, 600);
+    }
+
+    function focusProvince(p) {
+      const villages = villagesFor(p);
+      currentLabels = provinces.concat(villages);
+      globe.labelsData(currentLabels); globe.ringsData(villages);
+      globe.pointOfView({ lat: p.lat, lng: p.lng, altitude: 0.9 }, 1200);
+    }
+
+    function resetView() {
+      currentLabels = provinces.slice(); globe.labelsData(currentLabels); globe.ringsData([]);
+      globe.pointOfView({ lat: 16.2, lng: 106.3, altitude: 1.9 }, 1200);
+    }
+
+    function runTests() {
+      const out = [];
+      if (typeof THREE === 'undefined') out.push('THREE is missing');
+      if (typeof Globe !== 'function') out.push('Globe factory is missing');
+      if (!Array.isArray(currentLabels) || currentLabels.length !== 4) out.push('Expected 4 province labels initially');
+      DATA.forEach(p => {
+        const v = villagesFor(p);
+        if (!Array.isArray(v) || v.length === 0) out.push(`${p.name} should have at least 1 village`);
+        if (!v.every(x => x.name.endsWith(`— ${p.name}`))) out.push(`Villages of ${p.name} must end with "— ${p.name}"`);
+      });
+      const prov = provinces.find(p => p.name === 'Sơn La');
+      const v = villagesFor(prov);
+      const backup = currentLabels.slice(); currentLabels = provinces.concat(v);
+      if (currentLabels.length !== provinces.length + v.length) out.push('Merged labels length mismatch');
+      currentLabels = backup; resetView();
+      if (currentLabels.length !== 4) out.push('resetView should restore 4 province labels');
+
+      const panel = document.getElementById('tests');
+      if (out.length) { panel.className = 'tests err'; panel.textContent = 'TESTS FAILED\n' + out.join('\n'); panel.style.display = 'block'; }
+      else { panel.className = 'tests ok'; panel.textContent = 'All tests passed'; panel.style.display = 'block'; }
+    }
+
+    window.addEventListener('DOMContentLoaded', boot);
+  </script>
+</body>
+</html>
